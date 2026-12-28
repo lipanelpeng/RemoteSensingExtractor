@@ -1,0 +1,31 @@
+# 先在 Python 3.11 环境中从 PyTorch cu128 索引安装 torch/torchvision；
+# 再执行 pip install -r requirements.txt。不要把本文件中的 torch 改成
+# 默认 PyPI CPU 构建，否则 RTX 5060 无法获得 CUDA 加速。
+# Windows 中文环境安装前还必须执行 set PYTHONUTF8=1：groundingdino-py 的
+# setup.py 会以 UTF-8 写 README，但未显式指定 open() 的编码。
+
+torch==2.7.1
+torchvision==0.22.1
+
+# 文字提示分割：LangSAM 的 GroundingDINO 入口由 text extra 提供。
+segment-geospatial[text]==1.6.0
+groundingdino-py==0.4.0
+
+# 极简本地 Web 界面。
+transformers==4.50.3
+huggingface-hub==0.36.2
+gradio==6.15.1
+
+# 栅格读取、显示拉伸、统计、制图与导出。opencv-python-headless 与
+# segment-geospatial 的依赖保持一致，不额外安装桌面 GUI 版 OpenCV。
+numpy>=1.26,<2.3
+Pillow>=10
+rasterio>=1.4,<2
+opencv-python-headless>=4.10,<5
+# groundingdino-py 还会传递依赖桌面版 opencv-python；固定为同一版本，
+# 避免两个不同版本的 cv2 文件被先后写入同一 site-packages。
+opencv-python==4.14.0.94
+matplotlib>=3.9,<4
+shapely>=2.0,<3
+pyproj>=3.7.2,<4
+scipy>=1.13,<2

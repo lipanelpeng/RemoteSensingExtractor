@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.idea/
+.vscode/
+
+# 模型、字体缓存和运行结果通常很大，均不进入版本控制。
+data/
+outputs/
+work/
