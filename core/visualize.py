@@ -242,6 +242,26 @@ def render_result_figure(
     if image.ndim != 3 or image.shape[2] != 3:
         raise ValueError("成品图需要 H×W×3 的 RGB 数组。")
     binary = _as_binary_mask(mask, image.shape[:2])
+    display_image = image
+    display_binary = binary
+    display_max_side = 1600
+    if max(image.shape[:2]) > display_max_side:
+        # 分块统计可以运行在最高 4096 像素的工作网格上，但 PNG 对比图只需足够清晰；
+        # 缩略显示可避免 Matplotlib 对超大浮点图层进行描边时占用额外内存。
+        display_scale = display_max_side / max(image.shape[:2])
+        display_width = max(1, round(image.shape[1] * display_scale))
+        display_height = max(1, round(image.shape[0] * display_scale))
+        display_image = cv2.resize(
+            image, (display_width, display_height), interpolation=cv2.INTER_AREA
+        )
+        display_binary = (
+            cv2.resize(
+                binary.astype(np.uint8),
+                (display_width, display_height),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            > 0
+        )
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -271,13 +291,13 @@ def render_result_figure(
         color="#4e655e",
     )
 
-    left.imshow(image)
+    left.imshow(display_image)
     left.set_title("Input image", fontsize=13, fontweight="bold", pad=11, color="#23463d")
     left.set_axis_off()
 
-    right.imshow(image)
+    right.imshow(display_image)
     if metrics.target_pixels > 0:
-        highlighted = np.ma.masked_where(~binary, binary)
+        highlighted = np.ma.masked_where(~display_binary, display_binary)
         right.imshow(
             highlighted,
             cmap=ListedColormap(["#ffd23f"]),
@@ -288,7 +308,7 @@ def render_result_figure(
         )
         # 细描边让高亮在小目标上也清晰可辨。
         right.contour(
-            binary.astype(np.uint8),
+            display_binary.astype(np.uint8),
             levels=[0.5],
             colors=["#ffe978"],
             linewidths=1.0,

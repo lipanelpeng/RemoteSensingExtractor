@@ -25,11 +25,21 @@ class SegmentationError(RuntimeError):
 
 
 @dataclass
+class SegmentationInstance:
+    """单块影像中的一个检测实例，用于跨块去重。"""
+
+    mask: np.ndarray
+    box: np.ndarray
+    score: float
+    phrase: str
+
+
+@dataclass
 class SegmentationResult:
     """一次文字提示推理的精简结果。
 
-    仅保留合并后的二值掩膜以及检测摘要，不保存每张实例掩膜，能显著降低
-    高分辨率影像上的 CPU 内存占用。
+    ``mask`` 是所有实例的并集，便于旧调用方使用；``instances`` 保留各个目标的
+    紧凑掩膜、得分与短语，供分块流程做面积过滤和跨块去重。
     """
 
     mask: np.ndarray
@@ -39,6 +49,7 @@ class SegmentationResult:
     device: str
     used_fp16_autocast: bool
     candidates_before_limit: int
+    instances: tuple[SegmentationInstance, ...] = ()
 
 
 def normalize_caption(prompt: str) -> str:
@@ -76,8 +87,8 @@ def normalize_caption(prompt: str) -> str:
     return " . ".join(phrases) + " ."
 
 
-def combine_instance_masks(masks: Any) -> np.ndarray:
-    """把不同版本的 LangSAM/SAM 掩膜输出统一合并为 H×W 布尔数组。"""
+def instance_masks_from_output(masks: Any) -> list[np.ndarray]:
+    """把不同版本的 LangSAM/SAM 输出规范成逐实例 H×W 布尔数组。"""
 
     if hasattr(masks, "detach"):
         array = masks.detach().cpu().numpy()
@@ -86,9 +97,7 @@ def combine_instance_masks(masks: Any) -> np.ndarray:
     array = np.asarray(array)
 
     if array.size == 0:
-        if array.ndim >= 2:
-            return np.zeros(array.shape[-2:], dtype=bool)
-        raise SegmentationError("模型返回了空掩膜且缺少图像尺寸。")
+        return []
     if array.ndim == 2:
         array = array[None, ...]
     if array.ndim == 4 and array.shape[1] == 1:
@@ -96,10 +105,23 @@ def combine_instance_masks(masks: Any) -> np.ndarray:
     if array.ndim != 3:
         raise SegmentationError(f"无法识别模型返回的掩膜维度：{array.shape}。")
 
+    return [np.asarray(instance) > 0 for instance in array]
+
+
+def combine_instance_masks(masks: Any) -> np.ndarray:
+    """把不同版本的 LangSAM/SAM 掩膜输出统一合并为 H×W 布尔数组。"""
+
+    instances = instance_masks_from_output(masks)
+    if not instances:
+        raw = np.asarray(masks)
+        if raw.ndim >= 2:
+            return np.zeros(raw.shape[-2:], dtype=bool)
+        raise SegmentationError("模型返回了空掩膜且缺少图像尺寸。")
+
     # 逐张 OR，避免建立 (N, H, W) 的额外副本。SAM 返回的布尔掩膜中 True 表示目标。
-    merged = np.zeros(array.shape[-2:], dtype=bool)
-    for instance in array:
-        merged |= np.asarray(instance) > 0
+    merged = np.zeros(instances[0].shape, dtype=bool)
+    for instance in instances:
+        merged |= instance
     return merged
 
 
@@ -270,6 +292,7 @@ class LangSAMService:
                         device=device.type,
                         used_fp16_autocast=amp_enabled,
                         candidates_before_limit=0,
+                        instances=(),
                     )
 
                 if boxes_cpu.ndim != 2 or boxes_cpu.shape[1] != 4:
@@ -298,19 +321,40 @@ class LangSAMService:
                 )
                 with torch.inference_mode(), segmentation_context:
                     masks = model.predict_sam(pil_image, boxes_cpu)
-                binary_mask = combine_instance_masks(masks)
+                mask_arrays = instance_masks_from_output(masks)
+                instance_count = min(len(mask_arrays), boxes_cpu.shape[0])
+                mask_arrays = mask_arrays[:instance_count]
+                binary_mask = np.zeros(image.shape[:2], dtype=bool)
+                for instance_mask in mask_arrays:
+                    if instance_mask.shape != binary_mask.shape:
+                        raise SegmentationError(
+                            f"掩膜尺寸 {instance_mask.shape} 与输入尺寸 {image.shape[:2]} 不一致。"
+                        )
+                    binary_mask |= instance_mask
                 if binary_mask.shape != image.shape[:2]:
                     raise SegmentationError(
                         f"掩膜尺寸 {binary_mask.shape} 与输入尺寸 {image.shape[:2]} 不一致。"
                     )
+                boxes_numpy = boxes_cpu.numpy().astype(np.float32, copy=False)
+                scores_numpy = scores_cpu.numpy().astype(np.float32, copy=False)
+                instances = tuple(
+                    SegmentationInstance(
+                        mask=mask_arrays[index],
+                        box=boxes_numpy[index].copy(),
+                        score=float(scores_numpy[index]),
+                        phrase=selected_phrases[index] if index < len(selected_phrases) else "",
+                    )
+                    for index in range(instance_count)
+                )
                 return SegmentationResult(
                     mask=binary_mask,
-                    boxes=boxes_cpu.numpy().astype(np.float32, copy=False),
-                    scores=scores_cpu.numpy().astype(np.float32, copy=False),
-                    phrases=selected_phrases,
+                    boxes=boxes_numpy[:instance_count],
+                    scores=scores_numpy[:instance_count],
+                    phrases=selected_phrases[:instance_count],
                     device=device.type,
                     used_fp16_autocast=amp_enabled,
                     candidates_before_limit=candidate_count,
+                    instances=instances,
                 )
             except SegmentationError:
                 raise
@@ -321,7 +365,7 @@ class LangSAMService:
                     and isinstance(exc, getattr(torch.cuda, "OutOfMemoryError", ()))
                 ):
                     raise SegmentationError(
-                        "CUDA 显存不足。请把 MAX_IMAGE_SIDE 降到 1024–1280 后重启，"
+                        "CUDA 显存不足。请把 MAX_IMAGE_SIDE 降到 1024–2048，并把界面分块降到 768 px 后重启，"
                         "或关闭其他占用显存的程序；项目已使用 vit_b、FP16 autocast、"
                         "单任务串行和前 48 个候选框限制。"
                     ) from exc

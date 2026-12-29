@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import traceback
 import uuid
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,14 @@ from core.preprocess import (
     RasterProfile,
     load_image,
 )
-from core.segmenter import SegmentationError, SegmentationResult, get_segmenter
+from core.segmenter import SegmentationError, get_segmenter
+from core.tiler import (
+    DEFAULT_MAX_OBJECT_AREA_RATIO,
+    DEFAULT_TILE_OVERLAP,
+    DEFAULT_TILE_SIZE,
+    TiledExtractionResult,
+    extract_tiled,
+)
 from core.visualize import (
     AnalysisMetrics,
     analyze_mask,
@@ -86,14 +94,15 @@ def _runtime_banner() -> str:
     return (
         f"**运行环境：** {gpu_line}  \n"
         f"**模型：** LangSAM / GroundingDINO + SAM `{info['model_type']}` · {loaded}  \n"
-        f"**尺寸保护：** 最长边 {MAX_IMAGE_SIDE} px；GeoTIFF 在读取阶段自动降采样"
+        f"**大范围策略：** 工作网格最长边 ≤ {MAX_IMAGE_SIDE} px；"
+        f"默认按 {DEFAULT_TILE_SIZE} px 重叠切块推理"
     )
 
 
 def _format_success(
     metrics: AnalysisMetrics,
     profile: RasterProfile,
-    result: SegmentationResult,
+    result: TiledExtractionResult,
     prompt: str,
     box_threshold: float,
     text_threshold: float,
@@ -112,16 +121,26 @@ def _format_success(
         else "未降采样"
     )
     if metrics.target_count == 0:
-        heading = "## 未检测到目标"
-        hint = (
-            "可以适当降低 `box_threshold` 或 `text_threshold`，换用更具体的英文词"
-            "（例如 `solar panel`），或确认目标在影像中足够清晰。"
-        )
+        if result.rejected_area_count > 0:
+            heading = "## 未发现可信目标"
+            hint = (
+                f"共处理 {result.tile_count} 个分块，模型返回 {result.raw_instance_count} 个原始实例，"
+                f"但其中 {result.rejected_area_count} 个覆盖了过大瓦片区域，已作为大面积误检剔除。"
+                "这说明当前模型没有看清独立小建筑；可改用 512/768 px 分块并提高检测阈值。"
+                "若该区域是整幅县域/山区卫星图，建议使用遥感专用模型或对研究区影像进行微调。"
+            )
+        else:
+            heading = "## 未检测到目标"
+            hint = (
+                f"已处理 {result.tile_count} 个分块。可以适当降低 `box_threshold` 或 "
+                "`text_threshold`，换用更具体的英文词（例如 `solar panel`），或减小分块尺寸。"
+            )
     else:
         heading = "## 提取完成"
         hint = (
-            f"模型保留 {len(result.boxes)} 个候选检测框（原始 {result.candidates_before_limit} 个）；"
-            "统计数量为合并掩膜后的 4 连通目标数。"
+            f"共处理 {result.tile_count} 个重叠分块；原始实例 {result.raw_instance_count} 个，"
+            f"面积规则剔除 {result.rejected_area_count} 个，跨块重复去除 "
+            f"{result.rejected_duplicate_count} 个，最终保留 {result.target_count} 个独立目标。"
         )
 
     return f"""{heading}
@@ -130,6 +149,7 @@ def _format_success(
 - **检测到的目标数量：** {metrics.target_count}
 - **目标像素面积占比：** {metrics.coverage_percent:.3f}%（{metrics.target_pixels:,} / {metrics.image_pixels:,} px）
 - **实际物理面积：** {area_line}
+- **分块设置：** {result.tile_size}×{result.tile_size} px · 重叠 {result.overlap} px · {result.tile_count} 块
 - **推理信息：** {device_note} · 工作网格 {profile.width}×{profile.height} · {downsampled}
 
 {hint}
@@ -141,6 +161,9 @@ def run_extraction(
     prompt: str,
     box_threshold: float,
     text_threshold: float,
+    tile_size: int = DEFAULT_TILE_SIZE,
+    overlap: int = DEFAULT_TILE_OVERLAP,
+    max_object_area_ratio: float = DEFAULT_MAX_OBJECT_AREA_RATIO,
     progress: gr.Progress = gr.Progress(),
 ) -> tuple[str, str | None, str | None, str | None, str | None]:
     """Gradio 点击事件：任何可预期错误都转为界面提示，不让网页崩溃。"""
@@ -151,17 +174,27 @@ def run_extraction(
     try:
         progress(0.04, desc="读取影像并解析地理信息")
         loaded = load_image(uploaded_file, max_side=MAX_IMAGE_SIDE)
-        progress(0.18, desc="影像预处理完成，准备 LangSAM")
-        result = get_segmenter().segment(
+        progress(0.16, desc="影像预处理完成，准备分块推理")
+
+        def report_tile(message: str, fraction: float) -> None:
+            progress(0.18 + 0.66 * fraction, desc=message)
+
+        result = extract_tiled(
             loaded.rgb,
             prompt,
+            get_segmenter(),
             box_threshold=float(box_threshold),
             text_threshold=float(text_threshold),
+            tile_size=int(tile_size),
+            overlap=int(overlap),
+            max_object_area_ratio=float(max_object_area_ratio),
             use_fp16=True,
-            progress=lambda message: progress(0.48, desc=message),
+            progress=report_tile,
         )
         progress(0.84, desc="统计面积并绘制专题图")
         metrics = analyze_mask(result.mask, loaded.profile)
+        # 建筑、车辆等独立目标按实例计数；相邻掩膜即使像素接触也不应合并成一个目标。
+        metrics = replace(metrics, target_count=result.target_count)
 
         run_name = (
             f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
@@ -250,7 +283,7 @@ def build_demo() -> gr.Blocks:
                     box_threshold = gr.Slider(
                         minimum=0.05,
                         maximum=0.90,
-                        value=0.30,
+                        value=0.35,
                         step=0.01,
                         label="box_threshold（检测框置信度）",
                         info="调低通常能检出更多目标，也更容易误检。",
@@ -258,10 +291,33 @@ def build_demo() -> gr.Blocks:
                     text_threshold = gr.Slider(
                         minimum=0.05,
                         maximum=0.90,
-                        value=0.25,
+                        value=0.30,
                         step=0.01,
                         label="text_threshold（文字匹配置信度）",
                         info="提示词与图像区域匹配的筛选门槛。",
+                    )
+                with gr.Accordion("大范围影像：重叠分块识别", open=True):
+                    tile_size = gr.Radio(
+                        choices=[512, 768, 1024, 1280],
+                        value=DEFAULT_TILE_SIZE,
+                        label="分块尺寸（像素）",
+                        info="建筑极小时可试 512/768，但分块更多、耗时更长；1024 是 8 GB 显存的默认平衡值。",
+                    )
+                    overlap = gr.Slider(
+                        minimum=64,
+                        maximum=384,
+                        value=DEFAULT_TILE_OVERLAP,
+                        step=64,
+                        label="相邻分块重叠（像素）",
+                        info="用于完整覆盖横跨切块边界的目标；重叠越大，推理块数越多。",
+                    )
+                    max_object_area_ratio = gr.Slider(
+                        minimum=0.05,
+                        maximum=0.80,
+                        value=DEFAULT_MAX_OBJECT_AREA_RATIO,
+                        step=0.05,
+                        label="单个独立目标最大面积占比",
+                        info="剔除覆盖过大瓦片区域的 building/car 等候选；水体、道路、林地等连续地物不受此上限限制。",
                     )
                 run_button = gr.Button("一键提取并出图", variant="primary", elem_id="run-button")
                 runtime_note = gr.Markdown(_runtime_banner())
@@ -297,7 +353,15 @@ def build_demo() -> gr.Blocks:
         outputs = [status, figure_preview, png_download, mask_download, geojson_download]
         run_button.click(
             fn=run_extraction,
-            inputs=[upload, prompt, box_threshold, text_threshold],
+            inputs=[
+                upload,
+                prompt,
+                box_threshold,
+                text_threshold,
+                tile_size,
+                overlap,
+                max_object_area_ratio,
+            ],
             outputs=outputs,
             show_progress="minimal",
         )

@@ -50,7 +50,7 @@ def test_successful_click_produces_downloadable_files(
     )
 
     status, preview, png_file, mask_file, geojson_file = app_module.run_extraction(
-        str(source), "building", 0.3, 0.25, _Progress()
+        str(source), "building", 0.3, 0.25, 1024, 256, 0.25, _Progress()
     )
     assert "提取完成" in status
     assert preview is not None and Path(preview).exists()
@@ -62,7 +62,7 @@ def test_successful_click_produces_downloadable_files(
 
 def test_missing_upload_returns_friendly_message() -> None:
     status, preview, png_file, mask_file, geojson_file = app_module.run_extraction(
-        None, "building", 0.3, 0.25, _Progress()
+        None, "building", 0.3, 0.25, 1024, 256, 0.25, _Progress()
     )
     assert "请先上传影像" in status
     assert preview is png_file is mask_file is geojson_file is None

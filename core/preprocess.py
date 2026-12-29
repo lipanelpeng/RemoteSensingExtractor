@@ -1,8 +1,8 @@
 """影像读取、地理信息解析、显示拉伸与大图降采样。
 
 本模块不导入 PyTorch 或 SAMGeo，因此可以在没有 GPU 的环境中单独测试。
-所有 GeoTIFF 都在读取时通过 Rasterio 的 ``out_shape`` 降采样，避免先把
-数亿像素的原始栅格完整读入 16 GB 内存。
+GeoTIFF 在工作网格超过安全上限时通过 Rasterio 的 ``out_shape`` 提前降采样；
+默认上限为 4096 像素，随后再由分块模块以重叠瓦片送入模型，避免整图缩得太小。
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 SUPPORTED_EXTENSIONS = {".tif", ".tiff", ".jpg", ".jpeg", ".png"}
-DEFAULT_MAX_SIDE = 1536
+DEFAULT_MAX_SIDE = 4096
 MAX_PLAIN_IMAGE_PIXELS = 100_000_000
 
 
@@ -306,6 +306,7 @@ def _load_pillow_image(path: Path, max_side: int) -> LoadedImage:
 def load_image(path: str | Path, max_side: int = DEFAULT_MAX_SIDE) -> LoadedImage:
     """读取支持的影像并按最长边限制自动降采样。
 
+    默认保留到最长边 4096 像素，之后由分块器按最多 1024–1280 像素的窗口推理。
     GeoTIFF 保留 CRS 与缩放后的仿射变换供面积统计和导出使用；普通图片不带
     地理参考，仍可正常分割，但物理面积会显示为不可用。
     """

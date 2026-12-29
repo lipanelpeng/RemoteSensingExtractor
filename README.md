@@ -4,10 +4,11 @@
 `building`、`tree`、`car`、`water`、`road` 等英文提示词后，程序会自动完成：
 
 1. GeoTIFF/普通图片读取；GeoTIFF 多波段选择、16-bit 拉伸和大图降采样；
-2. 用 `segment-geospatial` 的 `LangSAM` 调用 GroundingDINO 检测目标，再用 SAM 生成掩膜；
-3. 统计连通目标数、目标像素覆盖率和实际物理面积；
-4. 生成“原图 / 半透明高亮叠加”成品对比图；
-5. 下载 PNG 成品图、分割掩膜 GeoTIFF；带地理参考的输入还可下载 GeoJSON。
+2. 把工作影像切成带重叠区域的瓦片，每块用 `LangSAM` 的 GroundingDINO + SAM 检测并分割；
+3. 过滤覆盖瓦片面积异常大的独立目标候选，跨块去重后拼接实例；
+4. 统计独立目标数、目标像素覆盖率和实际物理面积；
+5. 生成“原图 / 半透明高亮叠加”成品对比图；
+6. 下载 PNG 成品图、分割掩膜 GeoTIFF；带地理参考的输入还可下载 GeoJSON。
 
 项目默认针对 **Windows 11、16 GB 内存、RTX 5060 Laptop 8 GB 显存** 调优：
 
@@ -16,7 +17,9 @@
 - 每个进程只创建一个 LangSAM 单例，模型只加载一次，推理任务串行执行；
 - GroundingDINO 的候选框先按置信度截取前 48 个，再送入 SAM，避免大量框同时生成掩膜；
 - 每次推理后执行 Python 垃圾回收和 `torch.cuda.empty_cache()`；
-- GeoTIFF 通过 Rasterio `out_shape` 读取目标尺寸，不把原始超大图一次性读入内存；
+- 默认按 1024 px 瓦片、256 px 重叠推理，相邻块重复目标通过实例 IoU/包含率去除；
+- `building`、`car` 等独立目标可使用面积占比规则剔除“一整片山地被当成一栋建筑”的异常候选；
+- GeoTIFF 工作网格最长边默认 4096 px，通过 Rasterio `out_shape` 读取，随后分块送入模型；
 - 普通 JPG/PNG 超过 1 亿像素时给出明确提示，避免 Pillow 解压时耗尽内存。
 
 > 重要限制：文字提示模型的结果受影像分辨率、目标大小、视角和阈值影响。它适合课程演示
@@ -32,11 +35,15 @@ D:\RemoteSensingExtractor\
 │  ├─ __init__.py
 │  ├─ preprocess.py             # 影像读取、地理元信息、2%–98% 拉伸、大图保护
 │  ├─ segmenter.py              # LangSAM 单例、GroundingDINO+SAM、显存管理
+│  ├─ tiler.py                  # 重叠瓦片、逐块推理、实例拼接流程
+│  ├─ postprocess.py            # 实例裁剪、异常大面积过滤、跨块去重
 │  └─ visualize.py              # 统计、成品图、GeoTIFF 与 GeoJSON 导出
 ├─ tools\
 │  └─ check_environment.py      # 不加载模型的环境/CUDA 自检
 ├─ tests\
-│  └─ test_core.py              # 不下载模型的核心回归测试
+│  ├─ test_core.py              # 不下载模型的核心回归测试
+│  ├─ test_tiling.py            # 分块、面积过滤、跨块去重测试
+│  └─ test_app.py               # 界面事件与下载文件测试
 ├─ requirements.txt             # 完整直接依赖及固定版本
 ├─ README.md
 └─ .gitignore
@@ -68,7 +75,7 @@ D:\RemoteSensingExtractor\
 - `.tif/.tiff` 交给 Rasterio；优先识别颜色解释为 Red/Green/Blue 的三个波段，
   否则取不含 alpha 的前三个波段。单波段复制成 RGB，双波段用第二波段补足蓝色。
 - 各波段用有效像素的 2%–98% 分位数独立线性拉伸到 uint8，NoData/NaN/无穷值不参与统计。
-- `out_shape` 让 GDAL 在读取阶段返回最长边不超过 `MAX_IMAGE_SIDE` 的数据。
+- `out_shape` 让 GDAL 在读取阶段返回最长边不超过 `MAX_IMAGE_SIDE` 的数据，默认 4096 px。
 - JPG/PNG 经 EXIF 方向校正、转 RGB，并用 Lanczos 缩小；JPEG 会在解码阶段先 `draft`。
 - 普通图片没有可信地理坐标，因此绝不会伪造 CRS 或物理面积。
 
@@ -84,15 +91,25 @@ D:\RemoteSensingExtractor\
 - 若没有 `cuda`，代码会回退 CPU 以保证功能可演示，但速度会慢很多；正常交付环境应启用
   CUDA。是否使用 FP16 autocast 会显示在网页运行信息里。
 
-### 3. `core/visualize.py`
+### 3. `core/tiler.py` 与 `core/postprocess.py`
 
-- “目标数量”是合并所有实例掩膜后的 **4 连通区域数**，避免同一像素被两个框重复计算。
+- 瓦片按行优先滑窗；相邻块重叠区域保证横跨边界的建筑至少在部分瓦片中完整出现。
+- 每个块先返回独立实例，裁剪为只覆盖自身外接矩形的紧凑掩膜，不保存多张整图大小的数组。
+- `building`、`car` 等默认拒绝覆盖单块面积超过 20% 的实例；该规则可由界面调整。
+- 水体、道路、林地等天然连续或大面积类别不套用该上限，避免把整片水体误删。
+- 跨块实例按检测得分从高到低去重：同类别掩膜 IoU ≥ 0.45，或较小掩膜有 75% 以上被另一
+  掩膜包含时，视为同一目标。最终数量是去重后的实例数，而不是合并掩膜的连通区域数。
+
+### 4. `core/visualize.py`
+
+- 界面中的“目标数量”优先采用分块流程去重后的实例数；底层 `analyze_mask()` 仍提供
+  4 连通区域数作为不依赖模型的独立统计手段。
 - “像素面积占比”是合并后的唯一目标像素数除以整张工作影像像素数。
 - 有 CRS 与有效仿射变换时，先由掩膜生成多边形，从源 CRS 转到 WGS84，再转到全球等积的
   Equal Earth 投影求平方米面积。不会把经纬度或 Web Mercator 平面坐标直接当米。
 - GeoJSON 使用 WGS84/CRS84，一个连通区域对应一个 Polygon/MultiPolygon Feature。
-- 导出文件和统计都位于**工作分辨率网格**。例如原图 12000×8000、最长边限制 1536 时，
-  实际处理网格约为 1536×1024，仿射变换已按比例缩放。GeoJSON 因此是快速提取边界，
+- 导出文件和统计都位于**工作分辨率网格**。例如原图 12000×8000、最长边限制 4096 时，
+  实际处理网格约为 4096×2731，再切成重叠瓦片推理，仿射变换已按比例缩放。GeoJSON 因此是快速提取边界，
   不是原始全分辨率上的地籍级边界。
 
 ## 三、从零创建环境并启动
@@ -183,23 +200,25 @@ python app.py
 
 ## 四、现场演示建议
 
-1. 先上传一张目标占图像比例较大、清晰且无云的航拍/卫星截图，例如 `building` 或 `water`。
-2. 默认从 `box_threshold=0.30`、`text_threshold=0.25` 开始。
+1. 大范围影像保持默认 `1024 px` 分块和 `256 px` 重叠；建筑极小时可试 `768` 或
+   `512 px` 分块，但推理块数更多、耗时更长。
+2. 默认从 `box_threshold=0.35`、`text_threshold=0.30` 开始。
 3. 漏检较多时，把两个阈值每次降低约 0.03–0.05；误检较多时逐步提高。
 4. 提示词要具体。`solar panel`、`swimming pool` 通常比泛泛的 `object` 更稳定；
    当前权重面向英文，中文提示会被界面拒绝。
-5. 单目标影像也可能被多个框重复覆盖。网页显示的数量是合并后的连通区域数，而不是框数。
+5. 如果 `building` 仍把整片地形识别成一个目标，可把“单个独立目标最大面积占比”由
+   `0.20` 降到 `0.10–0.15`。水体、道路等连续类别不使用该上限。
 
 可选环境变量（在启动 `app.py` 的同一个终端设置）：
 
 ```powershell
-$env:MAX_IMAGE_SIDE="1024"   # 显存/内存更紧张时使用，默认 1536
-$env:MAX_DETECTIONS="24"     # 候选框更少，默认 48，允许 1–128
+$env:MAX_IMAGE_SIDE="2048"   # 显存/内存更紧张时使用，默认 4096
+$env:MAX_DETECTIONS="24"     # 每个块的候选框更少，默认 48，允许 1–128
 $env:APP_PORT="7861"         # 7860 被占用时更换端口
 python app.py
 ```
 
-CMD 中对应写法为 `set MAX_IMAGE_SIDE=1024`。`SAM_MODEL_TYPE` 只接受 `vit_b`。
+CMD 中对应写法为 `set MAX_IMAGE_SIDE=2048`。`SAM_MODEL_TYPE` 只接受 `vit_b`。
 
 ## 五、运行测试
 
@@ -212,7 +231,8 @@ python -m pytest tests -q --basetemp D:\RemoteSensingExtractor\work\pytest_temp
 
 测试会用临时合成的 16-bit 四波段 UTM GeoTIFF 验证：RGB 选择、2%–98% 拉伸、
 降采样仿射变换、连通目标数、像素占比、等积物理面积、GeoTIFF/GeoJSON 导出以及
-“未检测到目标仍可出图”。普通 PNG/JPG 的无地理参考路径也在测试范围内。
+“未检测到目标仍可出图”。分块测试还会验证重叠窗口覆盖、42% 异常建筑候选被拒绝、
+同一建筑跨块出现时只计一次，以及全局坐标映射。普通 PNG/JPG 路径也在测试范围内。
 真实模型推理需要按上一节安装完整依赖并联网下载权重，因此不放在无模型的核心单测中。
 
 ## 六、常见报错排查
@@ -273,14 +293,14 @@ python -m pip install "segment-geospatial[text]==1.6.0"
 程序会给出中文提示，并已自动清理缓存。继续降低工作尺寸后重启：
 
 ```bat
-set MAX_IMAGE_SIDE=1024
+set MAX_IMAGE_SIDE=2048
 set MAX_DETECTIONS=24
 python app.py
 ```
 
 同时关闭游戏、其他推理程序和占用显存的浏览器硬件加速页面。不要改用 `vit_h`；
-8 GB 显存不适合该默认权重。若影像包含大量极小目标，建议先切块，每块保留重叠区，
-推理后拼接掩膜，而不是无限提高整图尺寸。
+8 GB 显存不适合该默认权重。也可在界面中把分块从 `1024` 降到 `768/512`、减少重叠或把
+`MAX_DETECTIONS` 降到 24。
 
 ### 6. 未检测到目标
 
@@ -297,12 +317,13 @@ python app.py
 再访问 `http://127.0.0.1:7861`。如果只想局域网其他设备访问，可设置
 `$env:APP_HOST="0.0.0.0"`；课程演示默认仅绑定本机更安全。
 
-### 8. 大图为什么没有原始分辨率下载
+### 8. 大范围影像为什么仍然不是原始全分辨率成果
 
-为满足 16 GB 内存与 8 GB 显存约束，模型在工作网格上推理，PNG、TIF 掩膜、GeoJSON
-及面积统计均对应这个网格。需要全分辨率成果时，可把 GeoTIFF 按带重叠的瓦片切分并逐块
-运行，再以原始地理变换拼接。普通 PNG/JPG 超过 1 亿像素时会被拒绝，因为 Pillow 无法
-像 GDAL 一样按窗口只解压目标区域；请先切片或转为 COG/GeoTIFF。
+为满足 16 GB 内存与 8 GB 显存约束，输入先映射到最长边不超过 4096 px 的工作网格，
+再以 1024 px 左右的重叠瓦片送入模型。这样既避免整图被缩到约 800 px 后小目标消失，
+也避免一张 4000 px 大图直接进入 SAM。PNG、TIF 掩膜、GeoJSON 及面积统计对应工作网格；
+需要原始全分辨率成果时，仍应按原始栅格窗口设计外部分块任务。普通 PNG/JPG 超过 1 亿
+像素时会被拒绝，因为 Pillow 无法像 GDAL 一样按窗口只解压目标区域；请先切片或转为 COG/GeoTIFF。
 
 ## 七、依赖与参考
 
